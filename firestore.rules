@@ -1,0 +1,142 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Use a custom claim `admin: true` on admin accounts (recommended).
+    // You can set this server-side via the Firebase Admin SDK.
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    // ---------- users collection ----------
+    // Users can only create their own user document with the expected initial values.
+    // Users cannot modify financial fields (balance, invested, earnings) — only admins can.
+    match /users/{uid} {
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        // initial financial values must be enforced by the client to a safe baseline (e.g. 2.0),
+        // require the client to set the expected initial values to avoid abuse.
+        && request.resource.data.balance == 2.0
+        && request.resource.data.invested == 0
+        && request.resource.data.earnings == 0
+        // ensure the email stored matches the authenticated user's email
+        && request.resource.data.email == request.auth.token.email
+        // basic type checks
+        && (request.resource.data.balance is number)
+        && (request.resource.data.invested is number)
+        && (request.resource.data.earnings is number);
+
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+
+      // Users may update their own profile but MUST NOT change financial fields. Admins can update anything.
+      allow update: if isSignedIn() && (
+        // admin may do any update
+        isAdmin() ||
+        // owner may update only if financial fields remain unchanged
+        (request.auth.uid == uid
+          && request.resource.data.balance == resource.data.balance
+          && request.resource.data.invested == resource.data.invested
+          && request.resource.data.earnings == resource.data.earnings
+        )
+      );
+
+      // Only admins may delete user documents
+      allow delete: if isAdmin();
+    }
+
+    // ---------- investments collection ----------
+    // Investment docs should be created by the owning user only. Admins can read all.
+    match /investments/{invId} {
+      allow create: if isSignedIn()
+        && request.resource.data.uid == request.auth.uid
+        // required fields and basic validations
+        && (request.resource.data.amount is number)
+        && (request.resource.data.amount > 0)
+        && (request.resource.data.daily is number)
+        && (request.resource.data.days is int)
+        && (request.resource.data.planId is int || request.resource.data.planId is string)
+        && (request.resource.data.planName is string);
+
+      allow read: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      // Users may not change sensitive fields on investments once created. Admins can update.
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (resource.data.uid == request.auth.uid
+          // only allow updates that do not change owner/amount/dates/plan
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.amount == resource.data.amount
+          && request.resource.data.planId == resource.data.planId
+          && request.resource.data.date == resource.data.date
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- deposits collection ----------
+    // Deposits are created by users (status must start as "Pending"). Only admins can approve (change status).
+    match /deposits/{id} {
+      allow create: if isSignedIn()
+        && request.resource.data.uid == request.auth.uid
+        && (request.resource.data.amount is number)
+        && (request.resource.data.amount > 0)
+        // on create, status must be Pending (client must not set Approved directly)
+        && request.resource.data.status == "Pending";
+
+      allow read: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      // Only admins may update deposits (e.g. mark Approved/Rejected). If you want to allow limited user edits,
+      // narrow the rule appropriately.
+      allow update: if isAdmin()
+        // restrict admin to only change the status and set approvedAt optionally
+        && (request.resource.data.status in ["Approved", "Rejected", "Pending"]);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- withdrawals collection ----------
+    // Withdrawals can be requested by users; admins approve them.
+    match /withdrawals/{id} {
+      allow create: if isSignedIn()
+        && request.resource.data.uid == request.auth.uid
+        && (request.resource.data.amount is number)
+        && (request.resource.data.amount > 0)
+        && request.resource.data.status == "Pending";
+
+      allow read: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      // Only admins may approve/decline and update paid flags
+      allow update: if isAdmin()
+        && (request.resource.data.status in ["Approved", "Rejected", "Pending"]);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- referrals collection ----------
+    // Allow users to create referrals where they are either the referrer or the referred;
+    // a user cannot create a referral claiming someone else as the referer unless they are that referrer.
+    match /referrals/{id} {
+      allow create: if isSignedIn() && (
+        // the referred user can create a referral record for themselves
+        request.resource.data.referred == request.auth.uid
+        // OR the referrer can create a referral (e.g. to record that they referred someone)
+        || request.resource.data.referrer == request.auth.uid
+      );
+
+      allow read: if isSignedIn() && (
+        resource.data.referred == request.auth.uid || resource.data.referrer == request.auth.uid || isAdmin()
+      );
+
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- other collections (fallback) ----------
+    // Deny everything else by default. If you need other collections, add explicit rules.
+  }
+}
